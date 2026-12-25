@@ -40,8 +40,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
-                      session, style, tui, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, permissions,
+                      questions, session, style, tui, usercommands)
 from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -79,6 +79,7 @@ COMMAND_GROUPS = [
         "/add-dir": "add a folder to @ file completion",
         "/remove-dir": "remove an additional folder from @ file completion",
         "/theme": "dark or light colours, or auto (the terminal's)",
+        "/permissions": "command approval mode: risky (default), all, or off",
         "/vim": "vim keys in the input, or back to the usual ones",
         "/mouse": "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
         "/help": "commands and keys",
@@ -1325,6 +1326,7 @@ class Interactive:
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
         self.question_boxes: dict[Path, questions.Questions] = {}
+        self.permission_boxes: dict[Path, permissions.Permissions] = {}
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1362,6 +1364,10 @@ class Interactive:
             self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
         self.questions = self.question_boxes[session_dir]
         self.agent.user_input = self.questions
+        if session_dir not in self.permission_boxes:
+            self.permission_boxes[session_dir] = permissions.Permissions(self.queue_lock, self.refresh)
+        self.permissions = self.permission_boxes[session_dir]
+        self.agent.approve_bash = self.permissions.check
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -1470,7 +1476,9 @@ class Interactive:
             parts.append(f"↓ {kfmt(tokens).lower()} tokens")
         if not self.stopping:
             parts.append("esc to interrupt")
-        doing = "Stopping" if self.stopping else r.doing()
+        doing = ("Stopping" if self.stopping
+                 else "Waiting for permission" if getattr(self, "permissions", None) and self.permissions.snapshot()
+                 else r.doing())
         while len(parts) > 1 and tui.get_cwidth(doing) + len("  " + " · ".join(parts)) + 5 > width:
             parts.pop()                                   # what is being done comes before the key and the count
         tail = "  " + " · ".join(parts)
@@ -1539,6 +1547,7 @@ class Interactive:
             self.stopping = True
             self.agent.cancel()
             self.questions.clear()
+            self.permissions.clear()
             self.refresh()
 
     def _wait_snapshot(self) -> None:
@@ -2295,6 +2304,7 @@ class Interactive:
             self.agent.items = self.agent.items[:cut]
             self.agent.save_transcript()
             self.questions.clear()
+            self.permissions.clear()
             self.agent.journal("rewind", users=pick)
             self.agent.save_meta()
             self.save_messages(records[:max(pick - offset, 0)])
@@ -2614,6 +2624,26 @@ class Interactive:
             self.renderer.thinking = arg
             session.save_setting("show_thinking", arg)
             self.say(f"Reasoning summaries: {arg} (the full text is always kept in the transcript)")
+        elif cmd == "/permissions":
+            modes = list(permissions.MODES)
+            about = {
+                "risky": "ask before destructive, remote/network, install or system commands (default)",
+                "all": "ask before every command",
+                "off": "never ask; run every command automatically",
+            }
+            current = self.permissions.mode()
+            if not arg:
+                pick = self.select("Command permissions", [(m, " · ".join(t for t in (
+                    "current" if m == current else "", about[m]) if t)) for m in modes],
+                    initial=modes.index(current), filterable=False)
+                arg = modes[pick] if pick is not None else ""
+            if arg in modes:
+                session.save_setting("permissions", arg)
+                if arg != "off":
+                    self.permissions.reset_session_grants()
+                self.say(f"Permissions set to {arg} ({about[arg]}).", "ok")
+            elif arg:
+                self.say("Use /permissions risky, /permissions all, or /permissions off.", "warn")
         elif cmd == "/theme":
             names = list(style.THEMES)
             about = {"auto": "follow terminal appearance; /theme auto refreshes the background"}

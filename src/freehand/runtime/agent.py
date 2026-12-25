@@ -777,6 +777,7 @@ class Agent:
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
+        self.approve_bash: Callable[[str, str, Callable[[], None]], str | None] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -1625,6 +1626,10 @@ class Agent:
             blocked = self.pre_bash_hook(cmd)
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
+        if self.approve_bash:
+            denied = self.approve_bash(cmd, str(args.get("description") or ""), self._check_cancel)
+            if denied:
+                return f"bash: permission denied: {denied}"
         t1 = now()
         shell = _osutil.find_bash()
         if shell is None:

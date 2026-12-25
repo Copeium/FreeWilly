@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui
+from freehand import attachments, export, hooks, inputs, permissions, questions, session, ui
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -308,6 +308,8 @@ class Controller:
         self.questions = questions.Questions(self.lock, self.questions_changed, self.send)
         if user_input:
             self.agent.user_input = self.questions
+        self.permissions = permissions.Permissions(self.lock, self.permissions_changed)
+        self.agent.approve_bash = self.permissions.check
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -471,10 +473,23 @@ class Controller:
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "questions": self.questions.snapshot(),
+                "approvals": self.permissions.snapshot(),
                 "queued_messages": waiting, "pending": dict(self.pending)}
 
     def questions_changed(self) -> None:
         self.emit({"type": "questions_changed", "state": self.state()})
+
+    def permissions_changed(self) -> None:
+        self.emit({"type": "approvals_changed", "state": self.state()})
+
+    def approve(self, key: str, decision: str, note: str = "") -> None:
+        with self.lock:
+            if self.stopping:
+                raise ControlError("This turn is stopping.")
+            try:
+                self.permissions.decide(key, decision, note)
+            except ValueError as exc:
+                raise ControlError(str(exc)) from None
 
     def answer(self, key: str, answers: list[str] | None) -> None:
         with self.lock:
@@ -818,6 +833,7 @@ class Controller:
             self.tail.set()
         if self.stopping:
             self.questions.clear()
+            self.permissions.clear()
         self.mine()
         self.busy = False
         self.stopping = False
@@ -1027,6 +1043,7 @@ class Controller:
             first = not self.stopping
             self.stopping = True
             self.questions.clear()
+            self.permissions.clear()
         if first:
             self.emit({"type": "stopping"})
         self.agent.cancel()
@@ -1225,6 +1242,7 @@ class Controller:
                 self.agent.items = self.agent.items[:cut]
                 self.agent.save_transcript()
                 self.questions.clear()
+                self.permissions.clear()
                 self.agent.journal("rewind", users=n)
                 self.agent.save_meta()
                 self.mine()

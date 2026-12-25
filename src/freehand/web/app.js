@@ -912,6 +912,7 @@ function toolDescription(args) {
 }
 
 function liveDescription() {
+  if (view.state?.approvals?.length) return "Waiting for permission";
   if (view.state?.questions?.some((q) => q.wait)) return "Waiting for your answer";
   return toolDescription(view.tool?.args) || view.workDescription;
 }
@@ -1827,6 +1828,7 @@ function showEvent(ev) {
       syncOutbox();
       break;
     }
+    case "approvals_changed":
     case "questions_changed":
     case "queue_changed":
       if (!view.replaying) setState(ev.state);
@@ -2931,10 +2933,78 @@ function syncQuestions(state) {
   });
 }
 
+function approvalCard(request) {
+  const card = el("div", "approval-card");
+  card.dataset.id = request.id;
+  const head = el("div", "approval-head");
+  const title = el("span", "approval-title", "Permission required");
+  const badge = el("span", "approval-badge raw", request.reason || "Command");
+  head.append(el("span", "approval-mark"), title, badge);
+  const cmd = el("pre", "approval-cmd raw", "$ " + String(request.command || ""));
+  cmd.tabIndex = 0;
+  const note = el("input", "approval-note");
+  note.type = "text";
+  note.placeholder = "Optional note if denying (e.g. what to do instead)…";
+  note.setAttribute("aria-label", "Optional reason if denying");
+  const bar = el("div", "approval-actions");
+  const deny = el("button", "quiet approval-deny", "Deny");
+  const catLabel = request.category_label || request.category || "similar";
+  const allowCat = el("button", "quiet", `Allow ${catLabel}`);
+  const allowAll = el("button", "quiet", "Allow all this session");
+  const allow = el("button", "btn ink", "Allow once");
+  for (const b of [deny, allowCat, allowAll, allow]) b.type = "button";
+  async function decide(decision) {
+    const sid = view.session;
+    if (!sid) return;
+    for (const b of [deny, allowCat, allowAll, allow]) b.disabled = true;
+    note.disabled = true;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(sid)}/approve`,
+        { id: request.id, decision, note: decision === "deny" ? note.value.trim() : "" });
+    } catch (err) {
+      for (const b of [deny, allowCat, allowAll, allow]) b.disabled = false;
+      note.disabled = false;
+      if (view.session === sid) notice(err.message);
+    }
+  }
+  deny.onclick = () => decide("deny");
+  allowCat.onclick = () => decide("allow_category");
+  allowAll.onclick = () => decide("allow_session");
+  allow.onclick = () => decide("allow");
+  note.onkeydown = (event) => {
+    if (event.key === "Enter" && !deny.disabled) {
+      event.preventDefault();
+      decide("deny");
+    }
+  };
+  bar.append(deny, allowCat, allowAll, allow);
+  card.append(head);
+  if (request.description) card.append(el("div", "approval-desc raw", request.description));
+  card.append(cmd, note, bar);
+  return card;
+}
+
+function syncApprovals(state) {
+  const box = $("approvals");
+  if (!box) return;
+  const requests = state?.approvals || [];
+  box.hidden = !requests.length;
+  for (const node of [...box.children]) {
+    if (!requests.some((r) => r.id === node.dataset.id)) node.remove();
+  }
+  requests.forEach((request, index) => {
+    const current = box.children[index];
+    if (current?.dataset.id !== request.id) {
+      box.insertBefore(approvalCard(request), current || null);
+    }
+  });
+}
+
 function setState(state) {
   view.state = state;
   if (syncModels() && state) prefetchModels();
   syncWaiting(state);
+  syncApprovals(state);
   syncQuestions(state);
   queueMicrotask(() => dispatchEvent(new Event("freehand-state")));   // workspace tools follow the current session
   const busy = atWork(state);
@@ -6408,6 +6478,21 @@ async function openSettings(tab = null, adding = null) {
           restart: "Restart the local service to use next-question suggestions. Reloading the window only refreshes "
             + "the interface.",
         });
+        const perm = el("select");
+        for (const [value, name] of [
+          ["risky", "Destructive & network commands (default)"],
+          ["all", "Every command"],
+          ["off", "Never ask (run automatically)"],
+        ]) {
+          const option = el("option", "", name);
+          option.value = value;
+          perm.append(option);
+        }
+        perm.value = v.permissions || "risky";
+        perm.setAttribute("aria-label", "Command permissions");
+        perm.addEventListener("change", () => set("permissions", perm.value));
+        pane.append(card("Ask permission before running",
+          "Prompt before commands like rm, git push/reset, curl, or package installs", perm));
         const editors = el("select");
         for (const [value, name] of [["code", "VS Code"], ["cursor", "Cursor"], ["windsurf", "Windsurf"],
           ["zed", "Zed"]]) {

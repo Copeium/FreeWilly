@@ -1047,6 +1047,31 @@ class InputArea:
         box = getattr(self.host, "questions", None)
         return box.snapshot() if box else []
 
+    def _pending_approvals(self) -> list[dict[str, Any]]:
+        box = getattr(self.host, "permissions", None)
+        return box.snapshot() if box else []
+
+    def _approval_text(self) -> Fragments:
+        pending = self._pending_approvals()
+        if not pending:
+            return []
+        req = pending[0]
+        width = max(self._width() - 6, 20)
+        lines = [ln for ln in str(req.get("command") or "").splitlines() if ln.strip()] or [""]
+        shown = fit(lines[0], width)
+        extra = f"  (+{len(lines) - 1} more line{'s' if len(lines) > 2 else ''})" if len(lines) > 1 else ""
+        cat = str(req.get("category_label") or req.get("category") or "similar")
+        out: Fragments = [
+            ("class:warn.bold", f" ▲ Permission required · {req.get('reason') or 'Command'} "),
+        ]
+        if req.get("description"):
+            out.append(("class:dim", f"({fit(str(req['description']), max(width - 28, 12))})"))
+        out += [
+            ("", "\n   "), ("class:shell", "$ "), ("", shown), ("class:dim", extra),
+            ("class:dim", f"\n   y allow once · a allow {cat} · s allow all this session · n deny"),
+        ]
+        return out
+
     def _close_question(self) -> None:
         self.question = None
         self.app.layout.focus(self.buffer)
@@ -1078,7 +1103,23 @@ class InputArea:
         moving = Condition(lambda: self.finding == "moving")
         helping = Condition(lambda: self.help)
         answering = Condition(lambda: self.question is not None)
+        approving = Condition(lambda: bool(self._pending_approvals()))
         typing = ~finding & ~answering
+
+        def decide_approval(decision: str) -> None:
+            pending = self._pending_approvals()
+            if not pending:
+                return
+            try:
+                self.host.permissions.decide(pending[0]["id"], decision)
+            except ValueError as exc:
+                self.flash(str(exc))
+
+        for key, decision in (("y", "allow"), ("Y", "allow"), ("a", "allow_category"), ("A", "allow_category"),
+                              ("s", "allow_session"), ("S", "allow_session"), ("n", "deny"), ("N", "deny")):
+            @kb.add(key, filter=typing & empty & approving)
+            def _(event: Any, _decision: str = decision) -> None:
+                decide_approval(_decision)
 
         @kb.add("f2", filter=typing)
         def _(event: Any) -> None:
@@ -1432,6 +1473,8 @@ class InputArea:
             ConditionalContainer(HSplit([Window(FormattedTextControl(self.host.activity), dont_extend_height=True,
                                                 wrap_lines=False),
                                          Window(height=1)]), filter=busy & ~staging),
+            ConditionalContainer(Window(FormattedTextControl(self._approval_text), dont_extend_height=True,
+                                        wrap_lines=True), filter=Condition(lambda: bool(self._pending_approvals()))),
             ConditionalContainer(Window(FormattedTextControl(self._question_text), dont_extend_height=True,
                                         wrap_lines=True), filter=Condition(lambda: bool(self._pending_questions()))),
             ConditionalContainer(Window(FormattedTextControl(self._stage), height=meter.STAGE_ROWS), filter=staging),
