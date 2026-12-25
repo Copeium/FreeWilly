@@ -851,6 +851,27 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ctx(args: argparse.Namespace) -> int:
+    """Fast, pair-safe transcript context management for the current session ($FREEHAND_SESSION)."""
+    from freehand import ctx
+    try:
+        sdir = ctx.resolve_session(getattr(args, "session", None))
+        action = getattr(args, "action", None) or "list"
+        if action == "list":
+            print(ctx.list_context(sdir, min_tokens=int(getattr(args, "min_tokens", 0) or 0)))
+        elif action == "drop":
+            print(ctx.drop_context(sdir, list(args.indices), force=bool(args.force)))
+        elif action == "replace":
+            print(ctx.replace_context(sdir, args.span, args.summary, force=bool(args.force)))
+        else:
+            print(f"unknown ctx action: {action}", file=sys.stderr)
+            return 2
+    except (ValueError, OSError) as exc:
+        print(f"ctx: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     """The person's MCP servers: list, add, remove; and what the model runs from bash: tools, call."""
     import re
@@ -1351,6 +1372,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
+    p = sub.add_parser("ctx", help="inspect, drop or summarize items in $FREEHAND_SESSION/transcript.json")
+    p.add_argument("--session", help="session directory (default: $FREEHAND_SESSION)")
+    p.set_defaults(func=cmd_ctx)
+    cx = p.add_subparsers(dest="action")
+    cl = cx.add_parser("list", help="list transcript items with estimated token sizes")
+    cl.add_argument("--min-tokens", type=int, default=0, help="only show items at or above this size")
+    cd = cx.add_parser("drop", help="drop items or stub bulky tool outputs safely (e.g. `drop 4 9 11-13`)")
+    cd.add_argument("indices", nargs="+", metavar="ID", help="item index or inclusive range (e.g. 4 or 4-8)")
+    cd.add_argument("--force", action="store_true", help="allow dropping #0")
+    cr = cx.add_parser("replace", help='collapse an inclusive range into a summary (e.g. `replace 4-10 "Done"`)')
+    cr.add_argument("span", metavar="A-B", help="item index or inclusive range (e.g. 4-10)")
+    cr.add_argument("summary", help="replacement summary text")
+    cr.add_argument("--force", action="store_true", help="allow replacing #0")
     p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")

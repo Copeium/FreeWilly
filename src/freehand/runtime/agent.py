@@ -1776,6 +1776,50 @@ class Agent:
                 _osutil.unlock(f)
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
+    @staticmethod
+    def _item_kind(item: Any) -> str:
+        if not isinstance(item, dict):
+            return "item"
+        typ, role = item.get("type"), item.get("role")
+        if typ == "function_call_output" or role == "tool":
+            return "tool_out"
+        if typ == "function_call":
+            return "tool_call"
+        if typ == "reasoning":
+            return "reasoning"
+        content = item.get("content")
+        if isinstance(content, list):
+            types = {b.get("type") for b in content if isinstance(b, dict)}
+            if "tool_result" in types:
+                return "tool_out"
+            if "tool_use" in types:
+                return "tool_call"
+            if types & {"thinking", "redacted_thinking"} and not types & {"text", "tool_use"}:
+                return "reasoning"
+        if role == "assistant" and item.get("tool_calls"):
+            return "tool_call"
+        if role in ("user", "assistant", "developer", "system"):
+            return str(role)
+        return str(typ or "item")
+
+    @classmethod
+    def _largest_items_note(cls, items: list[dict[str, Any]], *, min_tokens: int = 800, limit: int = 5) -> str:
+        """Compact map of the largest items in transcript.json so the model can prune without an inspection turn."""
+        heavy: list[tuple[int, int, str]] = []
+        for idx, item in enumerate(items):
+            if idx == 0:
+                continue
+            chars, imgs = text_size(item)
+            tok = chars // 4 + imgs * IMAGE_TOKENS_EST
+            if tok < min_tokens:
+                continue
+            heavy.append((tok, idx, cls._item_kind(item)))
+        if not heavy:
+            return ""
+        heavy.sort(key=lambda row: (-row[0], row[1]))
+        parts = [f"#{idx} {kind} {tok / 1000:.1f}k" for tok, idx, kind in heavy[:limit]]
+        return " | largest: " + ", ".join(parts)
+
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
@@ -1783,9 +1827,10 @@ class Agent:
         used = m["last_context_tokens"]
         if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
             used = self.context_est
+        largest = self._largest_items_note(self.items)
         return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+                f"{(now() - m['t0']) / 60:.1f} min elapsed{largest}")
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
