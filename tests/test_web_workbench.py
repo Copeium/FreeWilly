@@ -20,6 +20,38 @@ def start(page, client, sid):
     page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)")
 
 
+def test_sidebar_updates_skip_translated_history(client, chrome_page):
+    page = chrome_page
+    start(page, client, create(client))
+    page.eval("""freehandLanguage('zh');
+        const turn = el('details', 'turn'), summary = el('summary', '', 'Worked');
+        turn.append(summary);
+        log.replaceChildren(turn, el('div', 'foot', 'Copy'));
+        const badge = el('span', '', 'Search');
+        $('side').append(badge);
+        new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))""")
+    page.wait_for("summary.textContent === '已完成' && log.lastChild.textContent === '复制' && badge.textContent === '搜索'")
+
+    # Count walks instead of timing a long chat. The translated badge confirms the observer actually ran.
+    page.eval("""window.historyWalks = 0;
+        const walk = document.createTreeWalker.bind(document);
+        document.createTreeWalker = (root, ...args) => {
+            if (log.contains(root)) window.historyWalks++;
+            return walk(root, ...args);
+        };
+        badge.firstChild.data = 'Settings';""")
+    page.wait_for("badge.textContent === '设置'")
+    assert page.eval("window.historyWalks") == 0
+
+    page.eval("badge.title = 'Copy'")
+    page.wait_for("badge.title === '复制'")
+    page.eval("badge.title = 'Close'")
+    page.wait_for("badge.title === '关闭'")
+    assert page.eval("window.historyWalks") == 0
+    page.eval("freehandLanguage('en')")
+    assert page.eval("[summary.textContent, log.lastChild.textContent, badge.title]") == ["Worked", "Copy", "Close"]
+
+
 def test_closed_csv_preview_skips_localization_until_reopened(client, chrome_page):
     page = chrome_page
     sid = create(client)
@@ -320,6 +352,8 @@ def test_files_shows_its_folder_as_steps_and_keeps_it_when_a_file_is_opened_and_
     chrome_page.wait_for("Boolean(document.querySelector('#drawer .file-row'))")
     folder = "[...document.querySelectorAll('#drawer .file-row .file-name')].find(b => b.textContent.trim() === %s)"
     chrome_page.eval(f"{folder % json.dumps('src')}.click()")
+    # a file has the mark of its type here too, as where a reply names it
+    chrome_page.wait_for(f"Boolean({folder % json.dumps('app.js')}?.querySelector('.file-type.fi-javascript'))")
     crumbs = "[...document.querySelectorAll('#drawer .crumb')].map(c => c.textContent).join('/')"
     chrome_page.wait_for(f"{crumbs}.endsWith('/src')")
     # the list's options are in its menu, not three pop-up menus above it
@@ -463,4 +497,25 @@ def test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_noth
     said = chrome_page.eval("document.querySelector('#drawer-body .workbench').textContent")
     assert said.startswith("Not a Git repository") and "fatal" not in said
     assert not chrome_page.eval("Boolean(document.querySelector('#drawer-body .workbench :is(button, .wb-error)'))")
+    assert not chrome_page.exceptions
+
+
+def test_git_names_an_untracked_file_as_a_person_would_and_offers_the_commit_once_something_is_staged(
+        client, chrome_page):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    (cwd / "new.md").write_text("one\n")
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for("Boolean(document.querySelector('.git-files .git-st'))")
+    assert chrome_page.eval("(s => [s.textContent, s.title])(document.querySelector('.git-files .git-st'))") == [
+        "U", "Untracked"]
+    commit = "[...document.querySelectorAll('.git-commit .btn')].find(b => b.textContent === 'Commit staged')"
+    assert not chrome_page.eval(f"{commit}.classList.contains('ink')")
+    assert chrome_page.eval("document.querySelector('.git-message input').placeholder") == "Commit message"
+    git(cwd, "add", ".")
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for(f"{commit}?.classList.contains('ink')")
+    assert chrome_page.eval("document.querySelector('.git-files .git-st').textContent") == "A"
     assert not chrome_page.exceptions
