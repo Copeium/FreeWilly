@@ -353,15 +353,46 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     return path
 
 
-def _read_tcp_endpoint(path: Path) -> tuple[int, str]:
+def _read_tcp_endpoint(path: Path) -> tuple[int, str, int | None]:
     try:
         info = json.loads(path.read_text(encoding="utf-8"))
         port, token = int(info["port"]), str(info["token"])
+        pid = int(info["pid"]) if info.get("pid") is not None else None
         if not (1 <= port <= 65535 and token):
             raise ValueError("invalid endpoint")
-        return port, token
+        return port, token, pid
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise McpError(f"the persistent MCP proxy endpoint could not be read ({exc})") from None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return True
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
 
 
 def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -373,7 +404,9 @@ def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         target: Any = str(sock_path)
     else:
-        port, token = _read_tcp_endpoint(sock_path)
+        port, token, pid = _read_tcp_endpoint(sock_path)
+        if not _pid_alive(pid):
+            raise McpError("the persistent MCP proxy is no longer running")
         body = (json.dumps({**payload, "token": token}, ensure_ascii=False) + "\n").encode("utf-8")
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         target = ("127.0.0.1", port)
@@ -381,6 +414,10 @@ def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict
         s.settimeout(timeout)
         try:
             s.connect(target)
+        except (TimeoutError, OSError) as exc:
+            # A live daemon accepts immediately into its listen backlog; connect failure/timeout means it is not up.
+            raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
+        try:
             s.sendall(body)
             s.shutdown(socket.SHUT_WR)
             while chunk := s.recv(65536):

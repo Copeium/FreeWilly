@@ -52,7 +52,7 @@ def test_persistent_tcp_daemon_preserves_state_and_requires_token(tmp_path: Path
 
     try:
         # Unauthorized TCP call without valid token is rejected.
-        port, _ = mcp._read_tcp_endpoint(ep)
+        port, _, _ = mcp._read_tcp_endpoint(ep)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.connect(("127.0.0.1", port))
             s.sendall(b'{"op":"ping","token":"wrong"}\n')
@@ -70,3 +70,13 @@ def test_persistent_tcp_daemon_preserves_state_and_requires_token(tmp_path: Path
     finally:
         mcp._sock_call(ep, {"op": "stop"}, timeout=2.0)
         thread.join(timeout=3.0)
+
+
+def test_stale_tcp_endpoint_is_detected_as_dead(tmp_path: Path, isolated_home: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp, "_use_unix", lambda: False)
+    spec = {"command": sys.executable, "args": ["-c", "pass"], "persistent": True}
+    ep = mcp._socket_path("stale", spec)
+    ep.write_text(json.dumps({"port": 59999, "token": "abc", "pid": 99999999}), encoding="utf-8")
+    client = mcp.PersistentClient("stale", spec, timeout=2.0)
+    assert client._answers() is False
