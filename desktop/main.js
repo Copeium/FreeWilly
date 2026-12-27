@@ -370,7 +370,22 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
-  app.on("before-quit", () => { app.isQuitting = true; });   // the server and its running turns carry on
+  let idleShutdownAttempted = false;
+  app.on("before-quit", (event) => {
+    app.isQuitting = true;
+    // Shut down the background daemon immediately when idle; /api/shutdown returns 409 if a turn is still running.
+    if (!idleShutdownAttempted && address && !SMOKE) {
+      idleShutdownAttempted = true;
+      event.preventDefault();
+      const base = new URL(address);
+      fetch(base.origin + "/api/shutdown", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${base.searchParams.get("token")}`, "Content-Type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(1500),
+      }).catch(() => {}).finally(() => app.quit());
+    }
+  });
   app.on("window-all-closed", () => app.quit());
   app.whenReady().then(async () => {
     if (app.dock && !app.isPackaged) app.dock.setIcon(DOCK_ICON);   // run from source, the Dock would show Electron's
