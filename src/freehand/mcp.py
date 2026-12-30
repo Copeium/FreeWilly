@@ -336,11 +336,21 @@ def _use_unix() -> bool:
     return hasattr(socket, "AF_UNIX")
 
 
+def _server_folder(spec: dict[str, Any]) -> str:
+    """Where a persistent server runs: its own "cwd", else the repository this call is in, else the folder itself.
+    A server started as `... .` or with relative paths works on that folder, so two projects must not share it."""
+    if spec.get("cwd"):
+        return str(Path(spec["cwd"]).resolve())
+    from freehand import session
+    here = Path.cwd()
+    return str(session.git_root(here) or here.resolve())
+
+
 def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     """Stable endpoint path for a persistent stdio server (Unix socket on POSIX, port/token JSON on Windows)."""
     sig = hashlib.sha256(json.dumps({
         "command": spec.get("command"), "args": spec.get("args") or [],
-        "cwd": spec.get("cwd"), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
+        "cwd": _server_folder(spec), "env": {str(k): expand(v) for k, v in sorted((spec.get("env") or {}).items())},
     }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     root = auth.home() / "mcp"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -460,6 +470,8 @@ def _unlink_socket(path: Path, ident: tuple[int, int] | None) -> None:
 
 def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S) -> int:
     """Keep one stdio MCP server alive behind a local socket (AF_UNIX on POSIX, 127.0.0.1+token on Windows)."""
+    # The daemon starts in the caller's folder. Only the server changes directory, even for a relative cwd.
+    spec = {**spec, "cwd": _server_folder(spec)}
     sock_path = _socket_path(name, spec)
     # Held while serving, so that calls made at the same time do not each leave a server running.
     running = open(auth.home() / "mcp" / f"{sock_path.stem}.lock", "w")
